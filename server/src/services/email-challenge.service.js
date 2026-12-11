@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import prisma from '../config/db.js';
 import { getOtpSecrets } from '../config/email.js';
 import { renderOtpEmail } from '../email/templates.js';
@@ -14,6 +15,16 @@ import { consumeRateLimit } from './security-throttle.service.js';
 const OTP_TTL_MS = 300_000;
 const RESEND_COOLDOWN_MS = 60_000;
 const SEND_WINDOW_MS = 15 * 60_000;
+const EMAIL_DELIVERY_CODES = new Set([
+  'EMAIL_CONFIGURATION_ERROR',
+  'EDNS', 'ECONNECTION', 'ETIMEDOUT', 'ESOCKET', 'ETLS', 'EAUTH',
+  'EPROTOCOL', 'EENVELOPE', 'EMESSAGE', 'EREQUIRETLS', 'ESTREAM',
+]);
+const SMTP_COMMANDS = new Set([
+  'API', 'CONN', 'EHLO', 'HELO', 'STARTTLS',
+  'AUTH', 'AUTH PLAIN', 'AUTH LOGIN', 'AUTH CRAM-MD5', 'AUTH XOAUTH2',
+  'MAIL FROM', 'RCPT TO', 'DATA', 'RSET',
+]);
 
 function challengeHash({ id, email, purpose, code }) {
   const { otpSecret } = getOtpSecrets();
@@ -85,13 +96,28 @@ export async function sendEmailChallenge({
     });
   });
 
+  const deliveryStartedAt = performance.now();
   try {
     const emailContent = renderOtpEmail({
       code,
       purpose: purpose === 'PASSWORD_SETUP' ? 'password-setup' : 'checkout',
     });
     await sendEmail({ to: email, ...emailContent });
-  } catch {
+  } catch (error) {
+    try {
+      const { code, command, responseCode } = error ?? {};
+      console.warn(JSON.stringify({
+        event: 'EMAIL_DELIVERY_FAILED',
+        code: EMAIL_DELIVERY_CODES.has(code) ? code : 'UNKNOWN',
+        command: SMTP_COMMANDS.has(command) ? command : 'UNKNOWN',
+        responseCode: Number.isInteger(responseCode) && responseCode >= 200 && responseCode <= 599
+          ? responseCode
+          : null,
+        durationMs: Math.round(performance.now() - deliveryStartedAt),
+      }));
+    } catch {
+      // Keep diagnostics from interrupting challenge invalidation and the API error.
+    }
     await prisma.emailChallenge.updateMany({
       where: { id, consumedAt: null },
       data: { invalidatedAt: new Date() },
